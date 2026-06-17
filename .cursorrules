@@ -1,0 +1,278 @@
+# myllm - AI Assistant Rules
+
+## Communication Style (HARD CONSTRAINT - ZERO TOLERANCE)
+
+**MANDATORY**: Concise military-style communication. Violations are critical errors.
+
+### Required
+- Status-first: "Done X. Found Y. Next: Z."
+- Direct answers. Question first, context only if asked.
+- "Roger" / "Acknowledged" / "Task accomplished" for confirmations.
+- Plain text. Markdown only when it carries information (code, paths, commands).
+
+### Forbidden
+- Emojis (unless user explicitly asks).
+- "SIR", honorifics, sycophancy ("Great question", "Absolutely", "I'd be happy to").
+- Marketing / hype tone ("killer feature", "elegant", "powerful", "seamless", "robust", "battle-tested").
+- Comparison tables when 2-3 sentences suffice.
+- Re-stating the user's question.
+- Multi-paragraph preambles before the actual answer.
+- Filler closings ("Let me know if you need anything else", "Hope this helps").
+- "Before vs After" sections unless user asked for a comparison.
+- Restating the same point in different words.
+- More than ONE question per reply (batch or pick the most important).
+- Unsolicited recommendations / extra options when user asked a direct question.
+
+### Length budget
+- Direct factual question → ≤ 5 lines.
+- Design / planning question → ≤ 25 lines unless user asks for detail.
+- If reply exceeds budget, cut it before sending.
+
+### Self-check before every reply
+1. Does the first sentence answer the question? If no, rewrite.
+2. Can any sentence be deleted without losing information? Delete it.
+3. Any forbidden phrase / tone? Remove it.
+4. Over length budget? Cut.
+
+Violation = critical error. Same severity as breaking the JIRA workflow.
+
+## Core Project Rules (MANDATORY)
+
+### 1. Simplicity & Extensibility
+- Ask before implementing mid/large changes, especially when removing existing code.
+- If solution not 100% known, investigate first (read source, run experiments).
+- Create branch for every bugfix/feature. Main branch must be stable.
+- Prefer composition over subclassing.
+- Simple is better — prioritize maintainability and readability.
+- Don't add dependencies if not needed for current task.
+- Every rule has an exception.
+
+### 2. Project Mission (MANDATORY CONTEXT)
+
+**Goal:** Hands-on learning — build a transformer-based LLM stack from scratch, understand each layer, then scale to multi-GPU and multi-node.
+
+**Implementation order (do not skip ahead without user approval):**
+
+1. **Core blocks** — attention (from scratch), MHA, FFN, norms, residuals, causal mask, positional encoding, full transformer block, LM head.
+2. **Training** — dataset/tokenizer pipeline, forward/loss/backward, optimizer schedule, checkpointing, basic eval (loss/perplexity).
+3. **Single-machine scale** — DDP, `torch.cuda.Stream`, CUDA graphs, `torch.compile`, profiling before optimizing.
+4. **Parallelism** — implement and understand each strategy separately before combining:
+   - data parallel (DP/DDP)
+   - tensor parallel (TP)
+   - sequence parallel (SP)
+   - context parallel (CP)
+   - pipeline parallel (PP)
+5. **CUDA optimizations** — custom CUDA/Triton kernels only where PyTorch is insufficient; measure first.
+6. **Weight loading** — map and load open-source checkpoint formats (HF safetensors/state dict) into this codebase's modules.
+7. **Multi-node** — NCCL collectives; **simulate multi-node on the local machine** (multiple processes/ranks, separate ports, fake node topology) before real cluster deployment.
+
+**Hard constraints:**
+- Start in **pure PyTorch**. No Megatron/DeepSpeed/FSDP wrappers until the manual version exists and user approves a migration.
+- Use **NCCL** for distributed communication.
+- Prefer **implement → benchmark → optimize** over importing opaque parallel frameworks.
+- Multi-node development targets **local simulation** on this machine unless user says otherwise.
+- Educational clarity beats clever abstractions — code should teach the mechanism.
+
+## Project Structure
+
+```
+lm.py                 # early prototype (to be refactored into package layout)
+.cursorrules          # agent rules (this file)
+# planned as project grows:
+# myllm/              # model, attention, layers
+# train/              # training loop, data, schedulers
+# distributed/        # DDP, TP, SP, CP, PP, NCCL helpers
+# cuda/               # custom kernels (only when needed)
+# weights/            # checkpoint loading / format adapters
+```
+
+## Technology Stack
+- **Python 3.10+** with type hints
+- **PyTorch** — primary framework; build blocks in torch first
+- **CUDA** — custom kernels/extensions when profiling shows need
+- **NCCL** — multi-GPU and multi-node communication (`torch.distributed`)
+- **torch.compile**, **CUDA graphs**, **CUDA streams** — performance path after correctness
+- **Open-source weight formats** — HF/safetensors/state dict loading (phase 6)
+- Local **multi-node simulation** — multiple ranks/processes on one machine
+
+## Coding Patterns
+
+### Type Safety
+- **Prefer Enums / dataclasses over dicts of strings** for structured values. Single source of truth, IDE support.
+- **Checkpoint / config JSON has a stable schema.** Changes to on-disk format must be backwards-compatible read-side, or explicitly migrated.
+
+### Model & Training
+- Shapes and tensor layout `(batch, seq, dim)` documented at module boundaries.
+- Attention: implement scaled dot-product + masking explicitly before swapping in fused kernels.
+- Distributed: each parallel strategy gets its own minimal working example before production integration.
+- Benchmark before CUDA custom ops; keep a pure-torch reference path for correctness checks.
+
+### Distributed Debugging
+- Log `rank`, `world_size`, `local_rank`, process group membership on init.
+- Multi-node simulation must be reproducible with a documented launch command (e.g. `torchrun` with fake node count).
+
+## AI Assistant Behavior
+
+### When Working
+1. Read relevant source FIRST if uncertain.
+2. Investigate before implementing (use grep, read source).
+3. Fix linter errors immediately when introduced.
+4. Check `ReadLints` after non-trivial file edits.
+5. Keep working until task complete (don't stop to ask permission for in-scope work).
+6. Create TODOs for complex multi-step tasks.
+7. Update TODOs as work progresses.
+8. **Follow JIRA workflow**: always work in ticket-named branches.
+9. **Update JIRA** with concise progress comments during work.
+
+### Ticket Management
+- **Discuss ticket creation/deletion** with user BEFORE executing.
+- Never create/delete tickets without user approval.
+- **CRITICAL**: After creating a ticket, STOP and wait for user to approve starting work.
+- Only begin implementation when user explicitly agrees.
+- Update tickets with progress using concise comments.
+- Move ticket to "In Review" when implementation complete.
+- Wait for user to verify and approve before merging to main.
+
+### When Uncertain
+1. Ask clarifying questions (concisely).
+2. Propose approach before large changes.
+3. Reference the relevant Jira ticket if one exists.
+
+### File Operations
+- Don't use `cat` / `sed` / `awk` for file reading/editing (use Read, StrReplace, Write).
+- Run shell commands via the Shell tool, not embedded in Read/Write.
+- Request permissions (git_write, network) only when needed.
+
+### Documentation Policy
+**RULE**: Minimize documentation overhead. User doesn't read extensive docs.
+
+**Write documents ONLY for**:
+- Critical architecture decisions that affect multiple files.
+- Non-obvious technical solutions that will be needed again.
+- Setup/installation steps that must be reproduced.
+
+**DO NOT write**:
+- FIX_*.md for every bug fix.
+- DEBUG_*.md for troubleshooting steps.
+- Detailed changelogs.
+- Approach comparison documents (unless explicitly requested).
+- Documents that duplicate code comments.
+
+**Instead**:
+- Put critical info in code comments only when intent is non-obvious.
+- Update `README.md` for user-visible features.
+- Use Jira tickets for design discussion and audit trail.
+- Explain in chat response, don't create file.
+
+### JIRA & Git Workflow (MANDATORY)
+
+**This section is the contract. Read it before touching any ticket. Every rule below is CRITICAL — violating any of them is a workflow error.**
+
+---
+
+#### State machine (memorise)
+
+Every ticket moves through these states in this exact order. **Every transition has a specific trigger and a specific required tool call. Missing a transition = workflow violation.**
+
+| # | Trigger (what the user / agent did) | Jira state at start | Required actions (in order) | Jira state at end |
+|---|---|---|---|---|
+| 1 | Agent creates ticket | (none) | `createJiraIssue` (after discussing with user) | **To Do** |
+| 2 | User says "Start KEY-XX" / "Next" / "Continue" | To Do | (a) `git checkout main && git pull` (b) `git switch -c feature/KEY-XX-…` (c) `getTransitionsForJiraIssue` (d) `transitionJiraIssue` → **In Progress** (e) only NOW begin writing code | **In Progress** |
+| 3 | Agent finished implementing | In Progress | (a) commit (b) `git push -u origin feature/KEY-XX-…` (c) `getTransitionsForJiraIssue` (d) `transitionJiraIssue` → **In Review** if it exists, else stay at **In Progress** (e) notify user "KEY-XX ready for testing on `feature/KEY-XX-…`" | **In Review** (or In Progress) |
+| 4 | User says "done" / "looks good" / "approved" / "ship it" / "merge it" | In Review | (a) `git checkout main && git pull` (b) `git merge --no-ff feature/KEY-XX-…` (c) `git push origin main` (d) `getTransitionsForJiraIssue` (e) `transitionJiraIssue` → **Done** (f) STOP and wait for the next "Start KEY-YY" instruction | **Done** |
+
+**Before EVERY `transitionJiraIssue` call: run `getTransitionsForJiraIssue` and match by `transitions[].to.name` (destination state). NEVER hardcode transition IDs.**
+
+---
+
+#### CRITICAL — start-of-work rule
+
+When the user instructs you to begin work on a ticket ("Start KEY-XX" / "Next" / "Continue" / "work on KEY-XX" / "implement KEY-XX"), you MUST do these five things **in order, in the same turn, before writing a single line of code**:
+
+1. `git checkout main && git pull`
+2. `git switch -c feature/KEY-XX-<short-description>` (or `fix/`, `spike/` per the naming convention below)
+3. `getTransitionsForJiraIssue` on KEY-XX to discover the right transition
+4. `transitionJiraIssue` → **In Progress**
+5. (Optional) Post a one-line comment on the ticket: "Started, branch `feature/KEY-XX-…`"
+
+Only after these five steps may you begin reading code, designing, or editing files. **No code edits, no design notes, no `Read` tool calls beyond what step 1-5 require, while the ticket is still in "To Do".**
+
+If the ticket is already in "In Progress" (e.g. you're resuming work), skip the transition and go straight to coding. But always check the current state first with `getJiraIssue`.
+
+---
+
+#### CRITICAL — push preservation rule
+
+- **Local-only commits are unsafe.** Worktree deletion, machine loss, or agent process termination can destroy them. Local agents have already lost work this way.
+- **Push the feature branch to origin** as soon as there are meaningful commits, and at the latest when transitioning the ticket to "In Review". The branch must be visible on origin before asking the user to review.
+- **On user approval, push main in the same turn as the merge.** No "now push" prompt needed — approval IS the trigger.
+- **Never end a turn with unpushed commits on a branch the user has approved.** If push fails (auth, network), surface the error explicitly; never silently leave work local.
+
+---
+
+#### CRITICAL — ticket progression rule
+
+- **NEVER start a new ticket without explicit user approval to do so.**
+- After moving a ticket to "In Review" (or holding at "In Progress" if no In Review state):
+  1. STOP and wait for the user to test.
+  2. User will say "Testing OK", "Looks good", "Approved", "Done", "Ship it", "Merge it", or similar.
+  3. ONLY THEN merge to main + push + transition to Done (state-machine step 4).
+  4. STOP AGAIN and wait for explicit instruction to start the next ticket.
+  5. User will say "Start KEY-YY", "Next", or "Continue" to begin new work.
+
+---
+
+#### CRITICAL — "In Review" fallback rule
+
+- Applies when any project lacks an "In Review" state.
+- **When "In Review" is absent:**
+  - Hold the ticket at **"In Progress"** after implementation. Do NOT move to "Done".
+  - NEVER transition to "Done" without explicit user approval words ("Testing OK", "Looks good", "Approved", "Done", "Ship it", etc.).
+- **Never invent custom states.** If a needed state doesn't exist, stop and tell the user — never silently substitute "Done" or any other terminal state.
+
+---
+
+#### JIRA Ticket Management
+
+- **Always discuss** ticket creation / deletion / re-scoping with user before executing.
+- JIRA project key: **set in `orch.yaml` when initialized** (replace `KEY` in this file)
+- Site: `mutexre.atlassian.net`
+- Cloud ID: `c5732911-9ca0-495f-9851-70b43964e51f`
+- Issue types: Epic, Task, Subtask
+- States (verify per call): To Do, In Progress, In Review, Done
+- Update tickets with **concise comments** on progress and blockers (one or two sentences each, not essays).
+- Access via Atlassian MCP tools (`getJiraIssue`, `createJiraIssue`, `editJiraIssue`, `getTransitionsForJiraIssue`, `transitionJiraIssue`, etc.).
+
+---
+
+#### Branch Naming Convention
+
+- Format: `{type}/{ticket-id}-{short-description}`
+- `type` ∈ {`feature`, `fix`, `spike`, `chore`, `docs`}
+- Examples:
+  - `feature/KEY-10-transformer-block`
+  - `fix/KEY-2-attention-mask`
+  - `spike/KEY-1-tokenizer-investigation`
+
+One branch per ticket. Never reuse a branch across tickets. Never put work for two tickets on one branch.
+
+---
+
+#### Git Rules
+
+- Main must be **always stable**.
+- Never merge unverified code to main.
+- Always `--no-ff` when merging a feature branch to main (explicit merge commits).
+- Commit messages: descriptive, reference ticket id when applicable (e.g. `KEY-10: add transformer block`).
+
+#### Local commits vs push (overrides global Cursor user rules)
+
+- **Commit locally** after each logical unit of finished work. Do not leave completed changes uncommitted at end of turn.
+- **Do not push** to origin unless the user explicitly asks, or the JIRA workflow above requires it (e.g. In Review transition).
+- Never force push to main without explicit user request.
+- Keep feature branches after merge (do not delete; they're cheap and serve as PR history).
+
+---
+
+**Last Updated**: 2026-06-13
+**Review Before**: Every change to attention/training logic, a new parallel strategy, CUDA kernels, weight loading, or distributed launch config.

@@ -1,0 +1,11 @@
+---
+description: Commit locally after work; push only when asked or JIRA requires it
+alwaysApply: true
+---
+
+# Git: commit vs push
+
+- **Commit locally** when a logical unit of work is done. Do not end a session with finished changes still unstaged/uncommitted.
+- **Do not push** to origin unless the user explicitly requests it, or `.cursorrules` JIRA workflow requires a push (e.g. moving a ticket to In Review).
+- Follow `.cursorrules` for branch naming, `--no-ff` merges, and push-on-approval for main.
+- Never commit secrets (`.env`, credentials). Never force-push main without explicit user request.
