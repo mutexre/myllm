@@ -18,7 +18,7 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
 COPY pyproject.toml .
-COPY lm.py device.py cli.py timing.py sort_data.py sort_eval.py checkpoint.py train_sort.py eval_sort.py infer_sort.py bench_step.py ./
+COPY lm.py device.py cli.py timing.py profiler.py sort_data.py sort_eval.py checkpoint.py train_sort.py eval_sort.py infer_sort.py bench_step.py ./
 
 RUN pip install --upgrade pip setuptools \
     && pip install .
