@@ -39,7 +39,7 @@ from device import (
 )
 from lm import LM
 from profiler import TrainProfiler, resolve_profile_dir
-from sort_data import SortTaskConfig, SortValSet
+from sort_data import BatchWorkerPool, SortTaskConfig, SortValSet, resolve_batch_workers
 from sort_eval import SortEvaluator, SortMetrics
 from timing import StageTimer
 
@@ -139,6 +139,7 @@ class SortTrainer:
         profile_repeat: int = 1,
         profile_memory: bool = False,
         profile_stack: bool = False,
+        batch_workers: int = 0,
     ) -> None:
         if model.vocab_size < cfg.vocab_size:
             raise ValueError(
@@ -191,6 +192,9 @@ class SortTrainer:
             record_memory=profile_memory,
             with_stack=profile_stack,
         )
+        workers = resolve_batch_workers(batch_workers)
+        self.batch_workers = workers
+        self._batch_pool = BatchWorkerPool(workers, cfg) if workers > 0 else None
         self._best_val_loss = float("inf")
         self._best_suffix_acc = -1.0
         self._best_exact_match = -1.0
@@ -290,6 +294,7 @@ class SortTrainer:
                                     self.device,
                                     self.train_gen,
                                     pad_to_task_max=self.pad_to_task_max,
+                                    worker_pool=self._batch_pool,
                                 )
                         with self.profiler.record("train/step"):
                             with self.timer.train_step():
@@ -349,6 +354,8 @@ class SortTrainer:
         finally:
             signal.signal(signal.SIGINT, previous_sigint)
             signal.signal(signal.SIGTERM, previous_sigterm)
+            if self._batch_pool is not None:
+                self._batch_pool.shutdown()
 
         if stop_requested and last_step > 0:
             ckpt_metrics = last_metrics or self.evaluator.evaluate()
@@ -395,6 +402,16 @@ def parse_args() -> argparse.Namespace:
         default=64,
         metavar="N",
         help="training batch size",
+    )
+    parser.add_argument(
+        "--batch-workers",
+        type=int,
+        default=0,
+        metavar="N",
+        help=(
+            "CPU worker processes for parallel batch encoding (0=off, -1=auto up to 8); "
+            "use with large --batch-size"
+        ),
     )
     parser.add_argument(
         "--min-len",
@@ -661,6 +678,8 @@ def format_training_command(args: argparse.Namespace) -> str:
         options.append("--timing")
     if args.amp != "off":
         options.append(f"--amp {args.amp}")
+    if args.batch_workers != 0:
+        options.append(f"--batch-workers {args.batch_workers}")
     if args.exact_match_every > 0:
         idx = options.index(f"--eval-every {args.eval_every}") + 1
         options.insert(idx, f"--exact-match-every {args.exact_match_every}")
@@ -724,6 +743,8 @@ def main() -> None:
             f"({args.profile_wait}+{args.profile_warmup}+{args.profile_active})"
             f"*{args.profile_repeat}"
         )
+    if args.batch_workers < -1:
+        raise SystemExit(f"batch_workers must be >= -1, got {args.batch_workers}")
     if args.max_seq_len is not None and args.max_seq_len < 1:
         raise SystemExit(f"max_seq_len must be >= 1, got {args.max_seq_len}")
     cfg = SortTaskConfig(
@@ -771,6 +792,13 @@ def main() -> None:
             plain=args.plain,
             text=f"batch padding: training sequences padded to task_seq_len={cfg.seq_len}",
             rich=f"[dim]batch padding:[/dim] training sequences padded to task_seq_len={cfg.seq_len}",
+        )
+    batch_workers = resolve_batch_workers(args.batch_workers)
+    if batch_workers > 0:
+        emit(
+            console,
+            plain=args.plain,
+            text=f"batch workers: {batch_workers} CPU processes (spawn) for row encoding",
         )
     warn_compile_settings(
         console,
@@ -839,6 +867,7 @@ def main() -> None:
         profile_repeat=args.profile_repeat,
         profile_memory=args.profile_memory,
         profile_stack=args.profile_stack,
+        batch_workers=args.batch_workers,
     ).run()
 
 

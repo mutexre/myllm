@@ -18,10 +18,17 @@ Batches are padded to the longest sequence in that batch.
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
+from multiprocessing import get_context
+from typing import TYPE_CHECKING
 
 import torch
+
+if TYPE_CHECKING:
+    from multiprocessing.context import BaseContext
 
 
 class SortChar(IntEnum):
@@ -200,6 +207,7 @@ class SortTaskConfig:
         generator: torch.Generator,
         *,
         pad_to_task_max: bool = False,
+        worker_pool: BatchWorkerPool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Online random batch; each row gets its own sampled array length."""
         rows: list[tuple[list[int], list[int]]] = []
@@ -216,7 +224,11 @@ class SortTaskConfig:
             sorted_vals = sorted(unsorted)
             rows.append((unsorted, sorted_vals))
         pad_to = self.seq_len if pad_to_task_max else None
-        return SortBatch.from_rows(rows, self, pad_to=pad_to).to(device)
+        if worker_pool is not None:
+            batch = worker_pool.encode_rows(rows, pad_to=pad_to)
+        else:
+            batch = SortBatch.from_rows(rows, self, pad_to=pad_to)
+        return batch.to(device)
 
 
 @dataclass(frozen=True)
@@ -309,6 +321,73 @@ class SortBatch:
 
     def to(self, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
         return self.tokens.to(device), self.loss_mask.to(device)
+
+
+_worker_cfg: SortTaskConfig | None = None
+
+
+def _init_batch_worker(cfg: SortTaskConfig) -> None:
+    global _worker_cfg
+    _worker_cfg = cfg
+
+
+def _encode_row(row: tuple[list[int], list[int]]) -> SortExample:
+    if _worker_cfg is None:
+        raise RuntimeError("batch worker pool was not initialized with SortTaskConfig")
+    unsorted, sorted_vals = row
+    return SortExample.from_arrays(unsorted, sorted_vals, _worker_cfg)
+
+
+def resolve_batch_workers(workers: int) -> int:
+    """Map CLI value to a worker count (0=off, -1=auto capped at 8)."""
+    if workers == 0:
+        return 0
+    if workers < 0:
+        cpus = os.cpu_count() or 1
+        return max(1, min(cpus - 1, 8))
+    return workers
+
+
+class BatchWorkerPool:
+    """Process pool that parallelizes SortExample encoding across CPU cores."""
+
+    _MIN_ROWS_PER_WORKER = 4
+
+    def __init__(self, workers: int, cfg: SortTaskConfig) -> None:
+        self.workers = workers
+        self.cfg = cfg
+        self._executor: ProcessPoolExecutor | None = None
+        if workers > 0:
+            ctx: BaseContext = get_context("spawn")
+            self._executor = ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=ctx,
+                initializer=_init_batch_worker,
+                initargs=(cfg,),
+            )
+
+    def encode_rows(
+        self,
+        rows: list[tuple[list[int], list[int]]],
+        *,
+        pad_to: int | None = None,
+    ) -> SortBatch:
+        if self._executor is None or len(rows) < self.workers * self._MIN_ROWS_PER_WORKER:
+            return SortBatch.from_rows(rows, self.cfg, pad_to=pad_to)
+        chunksize = max(1, len(rows) // (self.workers * 4))
+        examples = list(self._executor.map(_encode_row, rows, chunksize=chunksize))
+        return SortBatch.stack(examples, pad_to=pad_to)
+
+    def shutdown(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True)
+            self._executor = None
+
+    def __enter__(self) -> BatchWorkerPool:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.shutdown()
 
 
 @dataclass
