@@ -19,16 +19,12 @@ Batches are padded to the longest sequence in that batch.
 from __future__ import annotations
 
 import os
-from concurrent.futures import ProcessPoolExecutor
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import IntEnum
-from multiprocessing import get_context
-from typing import TYPE_CHECKING
 
 import torch
-
-if TYPE_CHECKING:
-    from multiprocessing.context import BaseContext
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 
 class SortChar(IntEnum):
@@ -207,27 +203,14 @@ class SortTaskConfig:
         generator: torch.Generator,
         *,
         pad_to_task_max: bool = False,
-        worker_pool: BatchWorkerPool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Online random batch; each row gets its own sampled array length."""
-        rows: list[tuple[list[int], list[int]]] = []
-        for _ in range(batch_size):
-            length = int(
-                torch.randint(self.min_len, self.max_len + 1, (1,), generator=generator)
-            )
-            unsorted = torch.randint(
-                0,
-                self.max_value,
-                (length,),
-                generator=generator,
-            ).tolist()
-            sorted_vals = sorted(unsorted)
-            rows.append((unsorted, sorted_vals))
-        pad_to = self.seq_len if pad_to_task_max else None
-        if worker_pool is not None:
-            batch = worker_pool.encode_rows(rows, pad_to=pad_to)
-        else:
-            batch = SortBatch.from_rows(rows, self, pad_to=pad_to)
+        batch = build_train_batch(
+            self,
+            batch_size,
+            generator,
+            pad_to_task_max=pad_to_task_max,
+        )
         return batch.to(device)
 
 
@@ -323,23 +306,70 @@ class SortBatch:
         return self.tokens.to(device), self.loss_mask.to(device)
 
 
-_worker_cfg: SortTaskConfig | None = None
+def sample_train_rows(
+    cfg: SortTaskConfig,
+    batch_size: int,
+    generator: torch.Generator,
+) -> list[tuple[list[int], list[int]]]:
+    rows: list[tuple[list[int], list[int]]] = []
+    for _ in range(batch_size):
+        length = int(
+            torch.randint(cfg.min_len, cfg.max_len + 1, (1,), generator=generator)
+        )
+        unsorted = torch.randint(
+            0,
+            cfg.max_value,
+            (length,),
+            generator=generator,
+        ).tolist()
+        rows.append((unsorted, sorted(unsorted)))
+    return rows
 
 
-def _init_batch_worker(cfg: SortTaskConfig) -> None:
-    global _worker_cfg
-    _worker_cfg = cfg
+def build_train_batch(
+    cfg: SortTaskConfig,
+    batch_size: int,
+    generator: torch.Generator,
+    *,
+    pad_to_task_max: bool = False,
+) -> SortBatch:
+    pad_to = cfg.seq_len if pad_to_task_max else None
+    rows = sample_train_rows(cfg, batch_size, generator)
+    return SortBatch.from_rows(rows, cfg, pad_to=pad_to)
 
 
-def _encode_row(row: tuple[list[int], list[int]]) -> SortExample:
-    if _worker_cfg is None:
-        raise RuntimeError("batch worker pool was not initialized with SortTaskConfig")
-    unsorted, sorted_vals = row
-    return SortExample.from_arrays(unsorted, sorted_vals, _worker_cfg)
+class SortTrainIterable(IterableDataset[tuple[torch.Tensor, torch.Tensor]]):
+    """Infinite stream of CPU batches for DataLoader worker prefetch."""
+
+    def __init__(
+        self,
+        cfg: SortTaskConfig,
+        *,
+        batch_size: int,
+        train_seed: int,
+        pad_to_task_max: bool,
+    ) -> None:
+        self.cfg = cfg
+        self.batch_size = batch_size
+        self.train_seed = train_seed
+        self.pad_to_task_max = pad_to_task_max
+
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        worker_info = get_worker_info()
+        worker_id = worker_info.id if worker_info is not None else 0
+        generator = torch.Generator().manual_seed(self.train_seed + worker_id)
+        while True:
+            batch = build_train_batch(
+                self.cfg,
+                self.batch_size,
+                generator,
+                pad_to_task_max=self.pad_to_task_max,
+            )
+            yield batch.tokens, batch.loss_mask
 
 
 def resolve_batch_workers(workers: int) -> int:
-    """Map CLI value to a worker count (0=off, -1=auto capped at 8)."""
+    """Map CLI value to DataLoader num_workers (0=sync, -1=auto capped at 8)."""
     if workers == 0:
         return 0
     if workers < 0:
@@ -348,46 +378,36 @@ def resolve_batch_workers(workers: int) -> int:
     return workers
 
 
-class BatchWorkerPool:
-    """Process pool that parallelizes SortExample encoding across CPU cores."""
+def build_train_dataloader(
+    cfg: SortTaskConfig,
+    *,
+    batch_size: int,
+    train_seed: int,
+    pad_to_task_max: bool,
+    num_workers: int,
+    prefetch_batches: int = 2,
+    pin_memory: bool = False,
+) -> DataLoader[tuple[torch.Tensor, torch.Tensor]]:
+    """
+    Producer/consumer batch pipeline via torch.utils.data.DataLoader.
 
-    _MIN_ROWS_PER_WORKER = 4
-
-    def __init__(self, workers: int, cfg: SortTaskConfig) -> None:
-        self.workers = workers
-        self.cfg = cfg
-        self._executor: ProcessPoolExecutor | None = None
-        if workers > 0:
-            ctx: BaseContext = get_context("spawn")
-            self._executor = ProcessPoolExecutor(
-                max_workers=workers,
-                mp_context=ctx,
-                initializer=_init_batch_worker,
-                initargs=(cfg,),
-            )
-
-    def encode_rows(
-        self,
-        rows: list[tuple[list[int], list[int]]],
-        *,
-        pad_to: int | None = None,
-    ) -> SortBatch:
-        if self._executor is None or len(rows) < self.workers * self._MIN_ROWS_PER_WORKER:
-            return SortBatch.from_rows(rows, self.cfg, pad_to=pad_to)
-        chunksize = max(1, len(rows) // (self.workers * 4))
-        examples = list(self._executor.map(_encode_row, rows, chunksize=chunksize))
-        return SortBatch.stack(examples, pad_to=pad_to)
-
-    def shutdown(self) -> None:
-        if self._executor is not None:
-            self._executor.shutdown(wait=True)
-            self._executor = None
-
-    def __enter__(self) -> BatchWorkerPool:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.shutdown()
+    Worker processes fill a bounded prefetch queue (ring buffer capacity =
+    prefetch_batches * num_workers when num_workers > 0).
+    """
+    dataset = SortTrainIterable(
+        cfg,
+        batch_size=batch_size,
+        train_seed=train_seed,
+        pad_to_task_max=pad_to_task_max,
+    )
+    return DataLoader(
+        dataset,
+        batch_size=None,
+        num_workers=num_workers,
+        prefetch_factor=prefetch_batches if num_workers > 0 else None,
+        pin_memory=pin_memory and num_workers > 0,
+        persistent_workers=num_workers > 0,
+    )
 
 
 @dataclass

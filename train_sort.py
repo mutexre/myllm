@@ -39,7 +39,12 @@ from device import (
 )
 from lm import LM
 from profiler import TrainProfiler, resolve_profile_dir
-from sort_data import BatchWorkerPool, SortTaskConfig, SortValSet, resolve_batch_workers
+from sort_data import (
+    SortTaskConfig,
+    SortValSet,
+    build_train_dataloader,
+    resolve_batch_workers,
+)
 from sort_eval import SortEvaluator, SortMetrics
 from timing import StageTimer
 
@@ -140,6 +145,7 @@ class SortTrainer:
         profile_memory: bool = False,
         profile_stack: bool = False,
         batch_workers: int = 0,
+        prefetch_batches: int = 2,
     ) -> None:
         if model.vocab_size < cfg.vocab_size:
             raise ValueError(
@@ -163,7 +169,7 @@ class SortTrainer:
         self.device_type = self.device.type
         self.amp = amp
         self.optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-        self.train_gen = torch.Generator().manual_seed(train_seed)
+        self.train_seed = train_seed
         self.val_set = SortValSet.build(
             cfg,
             val_size,
@@ -194,12 +200,23 @@ class SortTrainer:
         )
         workers = resolve_batch_workers(batch_workers)
         self.batch_workers = workers
-        self._batch_pool = BatchWorkerPool(workers, cfg) if workers > 0 else None
+        self.prefetch_batches = prefetch_batches
         self._best_val_loss = float("inf")
         self._best_suffix_acc = -1.0
         self._best_exact_match = -1.0
 
         self.model.to(self.device)
+
+    def _transfer_batch(
+        self,
+        tokens: torch.Tensor,
+        loss_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        non_blocking = self.batch_workers > 0 and self.device.type == "cuda"
+        return (
+            tokens.to(self.device, non_blocking=non_blocking),
+            loss_mask.to(self.device, non_blocking=non_blocking),
+        )
 
     def _should_run_exact_match(self, step: int) -> bool:
         if self.exact_match_every <= 0:
@@ -279,6 +296,18 @@ class SortTrainer:
         signal.signal(signal.SIGINT, request_stop)
         signal.signal(signal.SIGTERM, request_stop)
 
+        pin_memory = self.device.type == "cuda"
+        dataloader = build_train_dataloader(
+            self.cfg,
+            batch_size=self.batch_size,
+            train_seed=self.train_seed,
+            pad_to_task_max=self.pad_to_task_max,
+            num_workers=self.batch_workers,
+            prefetch_batches=self.prefetch_batches,
+            pin_memory=pin_memory,
+        )
+        batch_iter = iter(dataloader)
+
         try:
             with self.profiler:
                 with train_progress(
@@ -289,13 +318,8 @@ class SortTrainer:
                             break
                         with self.profiler.record("data/batch"):
                             with self.timer.stage("batch"):
-                                batch, step_mask = self.cfg.sample_train_batch(
-                                    self.batch_size,
-                                    self.device,
-                                    self.train_gen,
-                                    pad_to_task_max=self.pad_to_task_max,
-                                    worker_pool=self._batch_pool,
-                                )
+                                tokens, step_mask = next(batch_iter)
+                                batch, step_mask = self._transfer_batch(tokens, step_mask)
                         with self.profiler.record("train/step"):
                             with self.timer.train_step():
                                 loss = self.model.training_step(
@@ -354,8 +378,8 @@ class SortTrainer:
         finally:
             signal.signal(signal.SIGINT, previous_sigint)
             signal.signal(signal.SIGTERM, previous_sigterm)
-            if self._batch_pool is not None:
-                self._batch_pool.shutdown()
+            del batch_iter
+            del dataloader
 
         if stop_requested and last_step > 0:
             ckpt_metrics = last_metrics or self.evaluator.evaluate()
@@ -409,8 +433,18 @@ def parse_args() -> argparse.Namespace:
         default=0,
         metavar="N",
         help=(
-            "CPU worker processes for parallel batch encoding (0=off, -1=auto up to 8); "
-            "use with large --batch-size"
+            "DataLoader worker processes that prefetch CPU batches (0=sync in main thread, "
+            "-1=auto up to 8)"
+        ),
+    )
+    parser.add_argument(
+        "--prefetch-batches",
+        type=int,
+        default=2,
+        metavar="N",
+        help=(
+            "batches buffered per worker in DataLoader's prefetch queue "
+            "(ring capacity = N × --batch-workers when workers > 0)"
         ),
     )
     parser.add_argument(
@@ -680,6 +714,8 @@ def format_training_command(args: argparse.Namespace) -> str:
         options.append(f"--amp {args.amp}")
     if args.batch_workers != 0:
         options.append(f"--batch-workers {args.batch_workers}")
+    if args.prefetch_batches != 2:
+        options.append(f"--prefetch-batches {args.prefetch_batches}")
     if args.exact_match_every > 0:
         idx = options.index(f"--eval-every {args.eval_every}") + 1
         options.insert(idx, f"--exact-match-every {args.exact_match_every}")
@@ -745,6 +781,8 @@ def main() -> None:
         )
     if args.batch_workers < -1:
         raise SystemExit(f"batch_workers must be >= -1, got {args.batch_workers}")
+    if args.prefetch_batches < 1:
+        raise SystemExit(f"prefetch_batches must be >= 1, got {args.prefetch_batches}")
     if args.max_seq_len is not None and args.max_seq_len < 1:
         raise SystemExit(f"max_seq_len must be >= 1, got {args.max_seq_len}")
     cfg = SortTaskConfig(
@@ -795,10 +833,15 @@ def main() -> None:
         )
     batch_workers = resolve_batch_workers(args.batch_workers)
     if batch_workers > 0:
+        ring_capacity = args.prefetch_batches * batch_workers
         emit(
             console,
             plain=args.plain,
-            text=f"batch workers: {batch_workers} CPU processes (spawn) for row encoding",
+            text=(
+                f"data pipeline: DataLoader workers={batch_workers} "
+                f"prefetch_batches={args.prefetch_batches} "
+                f"(ring capacity {ring_capacity})"
+            ),
         )
     warn_compile_settings(
         console,
@@ -868,6 +911,7 @@ def main() -> None:
         profile_memory=args.profile_memory,
         profile_stack=args.profile_stack,
         batch_workers=args.batch_workers,
+        prefetch_batches=args.prefetch_batches,
     ).run()
 
 
