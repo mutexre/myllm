@@ -1,0 +1,13 @@
+.git
+.gitignore
+.cursorrules
+.planning
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+.mypy_cache
+.ruff_cache
+runs
+*.pt
+.DS_Store

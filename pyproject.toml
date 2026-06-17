@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "myllm"
+version = "0.1.0"
+description = "Hands-on transformer language model from scratch"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.2",
+    "tensorboard>=2.14",
+    "rich>=13",
+]
+
+[project.scripts]
+train-sort = "train_sort:main"
+eval-sort = "eval_sort:main"
+infer-sort = "infer_sort:main"
+bench-sort = "bench_step:main"
+
+[tool.setuptools]
+py-modules = ["lm", "device", "cli", "timing", "profiler", "sort_data", "sort_eval", "checkpoint", "train_sort", "eval_sort", "infer_sort", "bench_step"]

@@ -1,0 +1,58 @@
+# Remote GPU workflow (no repo on the remote machine):
+#
+#   REMOTE=ssh://user@gpu-host ./scripts/remote-gpu.sh setup   # once
+#   ./scripts/remote-gpu.sh build                              # build on remote via SSH context
+#   ./scripts/remote-gpu.sh train -- --plain --backend cuda --steps 50000 --logdir runs/sort
+#
+# Or manually:
+#   docker context create gpu --docker "host=ssh://user@gpu-host"
+#   docker --context gpu compose build
+#   docker --context gpu compose run --rm train --backend cuda ...
+#
+# Checkpoints live in the named volume `myllm-runs` on the GPU host (not in this repo tree).
+# Copy a checkpoint back: docker --context gpu run --rm -v myllm-runs:/runs alpine \
+#   cat /runs/sort/best.pt > best.pt
+
+services:
+  train:
+    build: .
+    image: myllm:cuda
+    gpus: all
+    init: true
+    stop_grace_period: 10s
+    volumes:
+      - myllm-runs:/app/runs
+    entrypoint: train-sort
+
+  eval:
+    image: myllm:cuda
+    gpus: all
+    volumes:
+      - myllm-runs:/app/runs
+    entrypoint: eval-sort
+
+  infer:
+    image: myllm:cuda
+    gpus: all
+    volumes:
+      - myllm-runs:/app/runs
+    entrypoint: infer-sort
+
+  bench:
+    image: myllm:cuda
+    gpus: all
+    volumes:
+      - myllm-runs:/app/runs
+    entrypoint: bench-sort
+
+  tensorboard:
+    image: myllm:cuda
+    ports:
+      - "6006:6006"
+    volumes:
+      - myllm-runs:/app/runs
+    entrypoint: tensorboard
+    command: ["--logdir", "/app/runs", "--bind_all"]
+
+volumes:
+  myllm-runs:
