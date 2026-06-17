@@ -20,6 +20,8 @@ services:
     gpus: all
     init: true
     stop_grace_period: 10s
+    # Default /dev/shm is 64MB; DataLoader workers share tensors via shm (needs much more).
+    shm_size: "2gb"
     volumes:
       - myllm-runs:/app/runs
     entrypoint: train-sort
